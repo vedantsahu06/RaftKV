@@ -1,10 +1,12 @@
-// Package wal implements WAL v1 framing, durable segment creation and group
-// commit.
+// Package wal implements WAL v1 framing, durable segment creation, group commit
+// and the segment reading used by recovery.
 //
 // The on-disk format, segment creation protocol, sequence assignment, batching,
-// one-write/one-Sync group commit and fail-stop behavior follow
-// docs/architecture/phase-1/WAL_DESIGN.md. Recovery scanning, rotation and
-// physical deletion are intentionally not part of this package yet.
+// one-write/one-Sync group commit, fail-stop behavior, segment validation and
+// incomplete-tail truncation follow docs/architecture/phase-1/WAL_DESIGN.md.
+// Deciding which segment is newest and mapping segments to generations belong to
+// recovery, not this package. Rotation and physical deletion are not
+// implemented yet.
 //
 // Only the dedicated WAL writer goroutine may own a Segment. The Segment
 // returned by CreateSegment is active only after the complete creation protocol

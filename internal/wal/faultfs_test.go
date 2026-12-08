@@ -20,11 +20,12 @@ type faultFS struct {
 	openErr    error
 	removeErr  error
 
-	writeErr   error
-	syncErr    error
-	closeErr   error
-	seekErr    error
-	shortWrite bool
+	writeErr    error
+	syncErr     error
+	closeErr    error
+	seekErr     error
+	truncateErr error
+	shortWrite  bool
 }
 
 func (f *faultFS) log(call string) {
@@ -126,6 +127,14 @@ func (f *faultFile) Seek(offset int64, whence int) (int64, error) {
 		return 0, f.fs.seekErr
 	}
 	return f.File.Seek(offset, whence)
+}
+
+func (f *faultFile) Truncate(size int64) error {
+	f.fs.log("file.truncate")
+	if f.fs.truncateErr != nil {
+		return f.fs.truncateErr
+	}
+	return f.File.Truncate(size)
 }
 
 var (

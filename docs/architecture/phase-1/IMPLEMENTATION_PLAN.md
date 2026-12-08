@@ -214,6 +214,20 @@ Scope:
 - fail-safe preservation of files;
 - no empty initialization over existing artifacts.
 
+Recovery result contract:
+
+- recovery returns the records that still need replay, grouped by generation
+  (one group per unflushed WAL segment, in ascending segment order, records in
+  ascending sequence order); recovered records are never discarded;
+- recovery also reports the next sequence (one greater than the highest
+  recovered or persisted sequence, never restarting at 1 for an existing
+  database), the next WAL segment ID and the next SSTable ID;
+- recovery is independent of the Memtable implementation and contains no
+  temporary Memtable abstraction. Rebuilding one sealed Memtable per recovered
+  generation, creating the fresh WAL segment and active Memtable, and starting
+  the WAL writer at the next sequence belong to Engine integration
+  (Milestone 10).
+
 Testing:
 
 - truncation at every byte boundary;
@@ -365,7 +379,16 @@ Scope:
   continue;
 - refusal to force-close resources still owned by background operations;
 - flush failure reporting;
-- close/reopen recovery path.
+- close/reopen recovery path;
+- recovery integration in `Engine.Open`: rebuild one sealed, read-only Memtable
+  per recovered generation by replaying its records in sequence order; create a
+  fresh WAL segment with the next segment ID and a fresh active Memtable for it;
+  start the WAL writer at the recovered next sequence;
+- **exclusive database ownership (pending requirement).** It must be acquired
+  before recovery reads or modifies any database state and held until
+  `Engine.Close` releases it. The locking mechanism is not yet designed and must
+  be decided before implementation. `Engine.Open` must not support normal
+  operation on an existing database until ownership is implemented.
 
 Testing:
 
@@ -378,7 +401,10 @@ Testing:
   later `Close` can wait for completion;
 - no forced handle closure after context expiry;
 - shutdown flush failure;
-- no claim of success for uncompleted writes.
+- no claim of success for uncompleted writes;
+- a second open of the same database is refused while ownership is held, and
+  recovery never runs without ownership;
+- reopen continues sequence numbering after the highest recovered sequence.
 
 Exit criteria:
 
@@ -489,6 +515,9 @@ Implementation may proceed only with these conditions:
    switching/publication/read stress with the race detector.
 4. AQ-006 must validate crash and power-loss behavior; documentation alone is not
    evidence.
+5. Exclusive database ownership is a pending requirement of Milestone 10. Its
+   mechanism is not yet designed. It must be implemented before `Engine.Open`
+   supports normal operation on an existing database.
 
 ## 8. Definition of done for Phase 1
 
