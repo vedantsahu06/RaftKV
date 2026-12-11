@@ -193,7 +193,7 @@ func newWriterHarness(t *testing.T, config WriterConfig) *writerHarness {
 	control := newControlledFile(segment.file)
 	segment.file = control
 
-	writer, err := NewWriter(segment, config)
+	writer, err := NewWriter(segment, 0, config)
 	if err != nil {
 		control.Close()
 		t.Fatalf("NewWriter() = %v", err)
@@ -374,7 +374,7 @@ func TestWriterStateString(t *testing.T) {
 }
 
 func TestNewWriterRejectsInvalidInputs(t *testing.T) {
-	if _, err := NewWriter(nil, basicWriterConfig()); !errors.Is(err, kverr.ErrInvalidArgument) {
+	if _, err := NewWriter(nil, 0, basicWriterConfig()); !errors.Is(err, kverr.ErrInvalidArgument) {
 		t.Fatalf("NewWriter(nil) = %v, want ErrInvalidArgument", err)
 	}
 
@@ -402,7 +402,7 @@ func TestNewWriterRejectsInvalidInputs(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			config := basicWriterConfig()
 			test.change(&config)
-			if _, err := NewWriter(segment, config); !errors.Is(err, kverr.ErrInvalidArgument) {
+			if _, err := NewWriter(segment, 0, config); !errors.Is(err, kverr.ErrInvalidArgument) {
 				t.Fatalf("NewWriter() = %v, want ErrInvalidArgument", err)
 			}
 		})
@@ -415,7 +415,7 @@ func TestNewWriterRejectsInvalidInputs(t *testing.T) {
 	if err := sealed.Seal(); err != nil {
 		t.Fatalf("Seal() = %v", err)
 	}
-	if _, err := NewWriter(sealed, basicWriterConfig()); !errors.Is(err, kverr.ErrInvalidArgument) {
+	if _, err := NewWriter(sealed, 0, basicWriterConfig()); !errors.Is(err, kverr.ErrInvalidArgument) {
 		t.Fatalf("NewWriter(sealed) = %v, want ErrInvalidArgument", err)
 	}
 }
@@ -450,6 +450,41 @@ func TestWriterAppendUsesOneWriteAndOneSync(t *testing.T) {
 	if record.Sequence != 1 || record.Type != types.EntryTypePut ||
 		!bytes.Equal(record.Key, []byte("key")) || !bytes.Equal(record.Value, []byte("value")) {
 		t.Fatalf("record = %+v, want put sequence 1 key/value", record)
+	}
+}
+
+// TestNewWriterContinuesAfterLastSequence: a writer for a later generation
+// continues the global sequence instead of restarting at 1.
+func TestNewWriterContinuesAfterLastSequence(t *testing.T) {
+	tests := []struct {
+		name         string
+		lastSequence types.Sequence
+		wantSequence types.Sequence
+		wantErr      error
+	}{
+		{"continues", 41, 42, nil},
+		{"last possible sequence", ^types.Sequence(0) - 1, ^types.Sequence(0), nil},
+		{"exhausted", ^types.Sequence(0), 0, ErrSequenceExhausted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fsys, dir := newTestWALDir(t)
+			segment, err := CreateSegment(fsys, dir, 1)
+			if err != nil {
+				t.Fatalf("CreateSegment() = %v", err)
+			}
+			writer, err := NewWriter(segment, tt.lastSequence, basicWriterConfig())
+			if err != nil {
+				segment.Seal()
+				t.Fatalf("NewWriter() = %v", err)
+			}
+			defer writer.Close(context.Background())
+
+			sequence, err := writer.Append(context.Background(), types.EntryTypePut, []byte("k"), []byte("v"))
+			if !errors.Is(err, tt.wantErr) || sequence != tt.wantSequence {
+				t.Fatalf("Append() = %d, %v; want %d, %v", sequence, err, tt.wantSequence, tt.wantErr)
+			}
+		})
 	}
 }
 

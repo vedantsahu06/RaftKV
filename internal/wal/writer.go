@@ -123,7 +123,13 @@ type appendResult struct {
 //
 // The caller transfers exclusive ownership of segment to the Writer. The
 // segment must be established and active. A successful Writer.Close seals it.
-func NewWriter(segment *Segment, config WriterConfig) (*Writer, error) {
+//
+// lastSequence is the highest sequence already used by the database: zero for
+// a new database, otherwise the last sequence of the previous generation or of
+// recovery. The first appended record gets lastSequence + 1, so sequences never
+// restart. If lastSequence is the maximum sequence, every Append returns
+// ErrSequenceExhausted.
+func NewWriter(segment *Segment, lastSequence types.Sequence, config WriterConfig) (*Writer, error) {
 	if segment == nil {
 		return nil, fmt.Errorf("%w: WAL segment must not be nil", kverr.ErrInvalidArgument)
 	}
@@ -152,9 +158,9 @@ func NewWriter(segment *Segment, config WriterConfig) (*Writer, error) {
 		shutdownCh: make(chan struct{}),
 		done:       make(chan struct{}),
 		state:      WriterOpen,
-		// New segments are empty. Recovery will supply a recovered next
-		// sequence when it is integrated in a later milestone.
-		nextSequence: 1,
+		// For the maximum lastSequence this wraps to zero, which Append
+		// already treats as "sequence space exhausted".
+		nextSequence: lastSequence + 1,
 	}
 
 	go writer.run()
