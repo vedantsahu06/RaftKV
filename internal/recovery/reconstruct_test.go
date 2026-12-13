@@ -84,7 +84,7 @@ func TestReconstructAdoptsProvenSSTables(t *testing.T) {
 	if len(result.Manifest.SSTables) != 2 || !result.Manifest.SSTables[0].Equal(first) || !result.Manifest.SSTables[1].Equal(second) {
 		t.Fatalf("Manifest SSTables = %+v, want SSTables 1 and 2", result.Manifest.SSTables)
 	}
-	requireIDs(t, "FlushedSegments", result.FlushedSegments, []types.SegmentID{1, 2})
+	requireIDs(t, "FlushedSegments", segmentIDs(result.FlushedSegments), []types.SegmentID{1, 2})
 	if len(result.Generations) != 1 || result.Generations[0].SegmentID != 3 {
 		t.Fatalf("Generations = %+v, want segment 3", result.Generations)
 	}
@@ -118,7 +118,7 @@ func TestReconstructAfterCorruptManifest(t *testing.T) {
 	if !bytes.Equal(readFile(t, brokenPath), brokenBytes) {
 		t.Fatal("reconstruction changed the corrupt Manifest file")
 	}
-	requireIDs(t, "FlushedSegments", result.FlushedSegments, []types.SegmentID{1})
+	requireIDs(t, "FlushedSegments", segmentIDs(result.FlushedSegments), []types.SegmentID{1})
 }
 
 func readFile(t *testing.T, path string) []byte {

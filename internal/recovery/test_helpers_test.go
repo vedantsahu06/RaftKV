@@ -249,3 +249,11 @@ func requireIDs(t *testing.T, name string, got, want []types.SegmentID) {
 		t.Fatalf("%s = %v, want %v", name, got, want)
 	}
 }
+
+func segmentIDs(segments []wal.SegmentInfo) []types.SegmentID {
+	var ids []types.SegmentID
+	for _, segment := range segments {
+		ids = append(ids, segment.ID)
+	}
+	return ids
+}

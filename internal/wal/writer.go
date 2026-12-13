@@ -111,8 +111,9 @@ type Writer struct {
 }
 
 type appendRequest struct {
-	frame  []byte
-	result chan appendResult
+	sequence types.Sequence
+	frame    []byte
+	result   chan appendResult
 }
 
 type appendResult struct {
@@ -238,8 +239,9 @@ func (w *Writer) Append(ctx context.Context, entryType types.EntryType, key, val
 	}
 
 	request := &appendRequest{
-		frame:  frame,
-		result: make(chan appendResult, 1),
+		sequence: sequence,
+		frame:    frame,
+		result:   make(chan appendResult, 1),
 	}
 
 	// A held slot guarantees this send cannot block. The writer releases the
@@ -352,6 +354,10 @@ func (w *Writer) run() {
 			return
 		}
 
+		// The batch is durable. Record its range before any caller learns of
+		// success, so a deletion authorization can never be checked against a
+		// range that misses an acknowledged record.
+		w.segment.recordSynced(batch[0].sequence, batch[len(batch)-1].sequence)
 		for _, admitted := range batch {
 			admitted.result <- appendResult{}
 		}

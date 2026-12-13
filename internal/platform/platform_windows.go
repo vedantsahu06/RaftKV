@@ -4,6 +4,7 @@ package platform
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 
 	"github.com/vedantsahu06/raftkv/internal/filesystem"
@@ -26,4 +27,9 @@ func New(root string) (filesystem.FS, error) {
 		return nil, err
 	}
 	return fsys, nil
+}
+
+// LockFile takes the exclusive ownership lock at path. See winfs.LockFile.
+func LockFile(path string) (io.Closer, error) {
+	return winfs.LockFile(path)
 }

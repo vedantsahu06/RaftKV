@@ -13,19 +13,32 @@
 // half-finished switch. See MEMTABLE_DESIGN.md §7–§8 and
 // CONCURRENCY_AND_LIFECYCLE.md §4–§6.
 //
-// Lock order: the admission gate, then the ReadView publication lock, then a
-// Memtable's own lock. No code takes them in another order.
+// Flush (flush.go) turns sealed generations into published SSTables, oldest
+// first, and then deletes files that no retained Manifest needs.
+//
+// Lock order, from first to last taken:
+//
+//  1. the admission gate (writes and switches) or flushMu (flushes);
+//  2. publishMu, held by whoever builds and publishes the next ReadView;
+//  3. the ReadView lock inside views;
+//  4. a Memtable's own lock.
+//
+// The gate and flushMu are never held together. sealedMu and failureMu are
+// only held for a moment, and no other lock is taken while holding them.
 package generation
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/vedantsahu06/raftkv/internal/filesystem"
 	"github.com/vedantsahu06/raftkv/internal/kverr"
+	"github.com/vedantsahu06/raftkv/internal/manifest"
 	"github.com/vedantsahu06/raftkv/internal/memtable"
+	"github.com/vedantsahu06/raftkv/internal/recovery"
 	"github.com/vedantsahu06/raftkv/internal/sstable"
 	"github.com/vedantsahu06/raftkv/internal/types"
 	"github.com/vedantsahu06/raftkv/internal/wal"
@@ -40,8 +53,10 @@ const maxSegmentID = ^types.SegmentID(0)
 
 // Config holds the settings of the write path.
 type Config struct {
-	// WALDir is the directory that holds the WAL segments.
-	WALDir string
+	// WALDir, SSTableDir and ManifestDir are the database directories.
+	WALDir      string
+	SSTableDir  string
+	ManifestDir string
 
 	// SegmentSize is the WAL segment size limit in bytes, header included.
 	SegmentSize int64
@@ -56,8 +71,19 @@ type Config struct {
 // generation is one WAL segment, its writer and its Memtable.
 type generation struct {
 	id       types.GenerationID
+	segment  *wal.Segment
 	writer   *wal.Writer
 	memtable *memtable.Memtable
+
+	// recoveredSegment is the segment metadata of a generation rebuilt by
+	// recovery. Such a generation is sealed from the start and has no segment
+	// object and no writer; segment and writer are nil.
+	recoveredSegment wal.SegmentInfo
+
+	// table is the SSTable built from this generation but not yet published.
+	// It is kept after a failed Manifest publication so the retry publishes
+	// the same file instead of building another one. Protected by flushMu.
+	table *sstable.Metadata
 
 	// segmentBytes is the segment header plus the records admitted so far. It
 	// only grows. It is changed only while the admission gate is held.
@@ -88,11 +114,42 @@ type Manager struct {
 	closed   bool
 	closeErr error
 
+	// publishMu makes "read the published view, build the next one, publish
+	// it" one step. Both switches and flushes publish views; without it one
+	// could overwrite the other's change.
+	publishMu sync.Mutex
+
+	// sealed holds the sealed generations that are not flushed yet, oldest
+	// first. A switch appends to it only after publishing the view that
+	// contains the sealed Memtable, so a flush never sees a generation that is
+	// missing from the published view.
+	sealedMu sync.Mutex
+	sealed   []*generation
+
+	// flushMu serializes flushes, so generations are published strictly in
+	// seal order (D-069). It protects the fields below.
+	flushMu       sync.Mutex
+	publisher     *manifest.Publisher
+	state         manifest.Manifest // the last durably published Manifest
+	nextSSTableID types.SSTableID
+
+	// pendingDeletion is the registry of WAL segments whose SSTable is durably
+	// published but which an older retained Manifest may still need. It holds
+	// plain metadata only, so a flushed generation is freed while its segment
+	// waits, possibly for many flushes. It lives in memory; after a restart,
+	// recovery rebuilds it from the segment files (Open's pendingDeletion).
+	pendingDeletion []wal.SegmentInfo
+
 	// failure is the fail-stop cause. It has its own lock because an admitted
 	// write must be able to record a failure while a switch holds the gate and
 	// waits for that write to finish.
 	failureMu sync.Mutex
 	failure   error
+
+	// flushNeeded holds a token when a sealed generation is waiting for a
+	// flush. It has room for one token, so many switches before the next flush
+	// leave a single token, and sending never blocks.
+	flushNeeded chan struct{}
 }
 
 // Open starts the write path with a new, empty generation.
@@ -100,11 +157,22 @@ type Manager struct {
 // segmentID is the ID for the new WAL segment; it must be larger than every
 // existing segment ID (wal.NextSegmentID, or recovery's NextSegmentID).
 // lastSequence is the highest sequence already used, zero for a new database.
-// tables is the published SSTable metadata from the Manifest; Open keeps its
-// own copy.
+//
+// state is the authoritative Manifest: the one recovery selected, or, for a
+// database whose first Manifest is not published yet, an empty state with
+// Version zero. nextSSTableID is the first SSTable ID that may be allocated
+// (recovery's NextSSTableID, D-076). Open keeps its own copy of state.
+//
+// pendingDeletion is the metadata of existing WAL segments whose data state
+// already publishes (recovery's FlushedSegments). They are deleted by a later
+// cleanup once the oldest retained Manifest covers them too.
+//
+// recovered is recovery's unflushed generations, oldest first. Each one is
+// rebuilt as a sealed Memtable and waits for a flush like any sealed
+// generation; FlushNeeded already holds a token for them.
 //
 // Starting does not trigger a switch.
-func Open(fsys filesystem.FS, config Config, segmentID types.SegmentID, lastSequence types.Sequence, tables []sstable.Metadata) (*Manager, error) {
+func Open(fsys filesystem.FS, config Config, segmentID types.SegmentID, lastSequence types.Sequence, state manifest.Manifest, nextSSTableID types.SSTableID, pendingDeletion []wal.SegmentInfo, recovered []recovery.Generation) (*Manager, error) {
 	if fsys == nil {
 		return nil, fmt.Errorf("%w: filesystem must not be nil", kverr.ErrInvalidArgument)
 	}
@@ -113,25 +181,155 @@ func Open(fsys filesystem.FS, config Config, segmentID types.SegmentID, lastSequ
 	if config.SegmentSize < smallestSegment {
 		return nil, fmt.Errorf("%w: WAL segment size %d is below the minimum %d", kverr.ErrInvalidArgument, config.SegmentSize, smallestSegment)
 	}
+	if err := validateStartState(state, lastSequence, nextSSTableID); err != nil {
+		return nil, err
+	}
+	if err := validatePendingDeletion(pendingDeletion, state, segmentID); err != nil {
+		return nil, err
+	}
+	sealed, err := rebuildGenerations(recovered, state, segmentID, lastSequence, config.Memtable)
+	if err != nil {
+		return nil, err
+	}
 
+	// The publisher holds no file open, so creating it first leaves nothing
+	// to clean up if the generation cannot be created.
+	publisher, err := manifest.NewPublisher(fsys, config.ManifestDir)
+	if err != nil {
+		return nil, err
+	}
 	active, err := createGeneration(fsys, config, segmentID, lastSequence)
 	if err != nil {
 		return nil, err
 	}
 
-	ownTables := make([]sstable.Metadata, len(tables))
-	for i, table := range tables {
-		ownTables[i] = table.Clone()
+	m := &Manager{
+		fsys:          fsys,
+		config:        config,
+		gate:          make(chan struct{}, 1),
+		active:        active,
+		publisher:     publisher,
+		state:         state.Clone(),
+		nextSSTableID: nextSSTableID,
+		// A copy, so the caller's slice is never changed by cleanup.
+		pendingDeletion: slices.Clone(pendingDeletion),
+		sealed:          sealed,
+		flushNeeded:     make(chan struct{}, 1),
 	}
 
-	m := &Manager{
-		fsys:   fsys,
-		config: config,
-		gate:   make(chan struct{}, 1),
-		active: active,
+	// The view lists sealed Memtables newest first; m.sealed is oldest first.
+	immutables := make([]*memtable.Memtable, 0, len(sealed))
+	for _, gen := range slices.Backward(sealed) {
+		immutables = append(immutables, gen.memtable)
 	}
-	m.views.publish(newReadView(active.memtable, nil, ownTables))
+	// The view gets its own copy of the table list, separate from m.state.
+	m.views.publish(newReadView(active.memtable, immutables, state.Clone().SSTables))
+	if len(sealed) > 0 {
+		m.flushNeeded <- struct{}{}
+	}
 	return m, nil
+}
+
+// rebuildGenerations rebuilds the sealed Memtable of every recovered
+// generation. It checks what recovery guarantees, because a mistake here would
+// publish wrong data: the generations are in ID order below the new active
+// segment, their metadata matches their records, and their sequences continue
+// the flushed watermark without a gap up to lastSequence.
+func rebuildGenerations(recovered []recovery.Generation, state manifest.Manifest, activeSegmentID types.SegmentID, lastSequence types.Sequence, config memtable.Config) ([]*generation, error) {
+	var sealed []*generation
+	expectedSequence := state.FlushedThroughSeq + 1
+	var previousID types.SegmentID
+	for _, gen := range recovered {
+		info := gen.Segment
+		if len(gen.Records) == 0 || gen.SegmentID != info.ID || !info.Sealed || info.ID <= previousID || info.ID >= activeSegmentID {
+			return nil, fmt.Errorf("%w: recovered generation %d with segment %+v is not a sealed generation older than segment %d", kverr.ErrInvalidArgument, gen.SegmentID, info, activeSegmentID)
+		}
+		first := gen.Records[0].Sequence
+		last := gen.Records[len(gen.Records)-1].Sequence
+		if info.MinSequence != first || info.MaxSequence != last || first != expectedSequence {
+			return nil, fmt.Errorf("%w: recovered generation %d holds sequences %d..%d (segment %+v), want it to start at %d", kverr.ErrInvalidArgument, gen.SegmentID, first, last, info, expectedSequence)
+		}
+
+		entries := make([]memtable.Entry, len(gen.Records))
+		for i, record := range gen.Records {
+			entries[i] = memtable.Entry{Type: record.Type, Sequence: record.Sequence, Key: record.Key, Value: record.Value}
+		}
+		table, err := memtable.Rebuild(gen.SegmentID, entries, config)
+		if err != nil {
+			return nil, fmt.Errorf("rebuild generation %d: %w", gen.SegmentID, err)
+		}
+		sealed = append(sealed, &generation{id: gen.SegmentID, memtable: table, recoveredSegment: info})
+		previousID = info.ID
+		expectedSequence = last + 1
+	}
+	if len(recovered) > 0 && expectedSequence-1 != lastSequence {
+		return nil, fmt.Errorf("%w: recovered generations end at sequence %d, but the last sequence is %d", kverr.ErrInvalidArgument, expectedSequence-1, lastSequence)
+	}
+	return sealed, nil
+}
+
+// segmentInfo returns the metadata of the generation's WAL segment.
+func (gen *generation) segmentInfo() wal.SegmentInfo {
+	if gen.segment == nil {
+		return gen.recoveredSegment
+	}
+	return gen.segment.Info()
+}
+
+// FlushNeeded returns a channel that holds a token while a sealed generation
+// waits for a flush. Whoever runs flushes receives the token and calls Flush.
+func (m *Manager) FlushNeeded() <-chan struct{} {
+	return m.flushNeeded
+}
+
+// Failure returns the fail-stop cause, or nil while the Manager works. It
+// always wraps kverr.ErrFailed.
+func (m *Manager) Failure() error {
+	return m.failureErr()
+}
+
+// validateStartState checks the arguments of Open that describe the existing
+// database.
+func validateStartState(state manifest.Manifest, lastSequence types.Sequence, nextSSTableID types.SSTableID) error {
+	if state.Version == 0 {
+		// No Manifest is published yet, so the state must be empty.
+		if state.FormatVersion != manifest.FormatVersion || state.FlushedThroughSeq != 0 || state.NextSSTableID == 0 || len(state.SSTables) != 0 {
+			return fmt.Errorf("%w: an unpublished Manifest state must be empty", kverr.ErrInvalidArgument)
+		}
+	} else if err := state.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", kverr.ErrInvalidArgument, err)
+	}
+	if nextSSTableID < state.NextSSTableID {
+		return fmt.Errorf("%w: next SSTable ID %d is below the Manifest's %d", kverr.ErrInvalidArgument, nextSSTableID, state.NextSSTableID)
+	}
+	// Sequences never go backwards: everything flushed was already used.
+	if lastSequence < state.FlushedThroughSeq {
+		return fmt.Errorf("%w: last sequence %d is below the flushed watermark %d", kverr.ErrInvalidArgument, lastSequence, state.FlushedThroughSeq)
+	}
+	return nil
+}
+
+// validatePendingDeletion checks that every recovered pending deletion keeps
+// the guarantees that a flush gives its own entries: the segment is sealed,
+// holds records, is older than the new active segment, and its exact range is
+// published by an SSTable of its generation in state.
+func validatePendingDeletion(pendingDeletion []wal.SegmentInfo, state manifest.Manifest, activeSegmentID types.SegmentID) error {
+	for _, segment := range pendingDeletion {
+		if !segment.Sealed || segment.MinSequence == 0 || segment.ID >= activeSegmentID {
+			return fmt.Errorf("%w: WAL segment %+v cannot wait for deletion", kverr.ErrInvalidArgument, segment)
+		}
+		published := false
+		for _, table := range state.SSTables {
+			if table.SourceWALSegmentID == segment.ID && table.MinSequence == segment.MinSequence && table.MaxSequence == segment.MaxSequence {
+				published = true
+				break
+			}
+		}
+		if !published {
+			return fmt.Errorf("%w: no published SSTable holds exactly the records of WAL segment %+v", kverr.ErrInvalidArgument, segment)
+		}
+	}
+	return nil
 }
 
 // createGeneration creates the Memtable, then the WAL segment, then its
@@ -153,6 +351,7 @@ func createGeneration(fsys filesystem.FS, config Config, id types.GenerationID, 
 	}
 	return &generation{
 		id:           id,
+		segment:      segment,
 		writer:       writer,
 		memtable:     table,
 		segmentBytes: types.WALSegmentHeaderSize,
@@ -321,11 +520,26 @@ func (m *Manager) switchLocked() error {
 	// the new active Memtable and the old one, now sealed. A reader sees
 	// either the old view or this one, never something in between.
 	m.active = next
+	m.publishMu.Lock()
 	current := m.views.published()
 	immutables := make([]*memtable.Memtable, 0, len(current.immutables)+1)
 	immutables = append(immutables, old.memtable)
 	immutables = append(immutables, current.immutables...)
 	m.views.publish(newReadView(next.memtable, immutables, current.tables))
+	m.publishMu.Unlock()
+
+	// Only now may a flush pick up the old generation: its Memtable is in the
+	// published view.
+	m.sealedMu.Lock()
+	m.sealed = append(m.sealed, old)
+	m.sealedMu.Unlock()
+
+	// Ask for a flush. If a token is already waiting, that flush will pick
+	// this generation up too.
+	select {
+	case m.flushNeeded <- struct{}{}:
+	default:
+	}
 	return nil
 }
 

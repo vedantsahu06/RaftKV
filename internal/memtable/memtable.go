@@ -141,6 +141,44 @@ func New(generation types.GenerationID, lastApplied types.Sequence, config Confi
 	return m, nil
 }
 
+// Rebuild creates the sealed Memtable of one recovered generation from the
+// records of its WAL segment. entries must be the segment's records in
+// ascending sequence order without gaps, as recovery returns them.
+//
+// The memory limits in config are not enforced here. The records are already
+// durable, and refusing them would make the database impossible to open. The
+// replayed size can also differ from the original one, because node heights
+// are random. Usage may therefore briefly exceed the limit after a restart,
+// until the generation is flushed. The usage is still accounted.
+func Rebuild(generation types.GenerationID, entries []Entry, config Config) (*Memtable, error) {
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("%w: a recovered generation has at least one record", kverr.ErrInvalidArgument)
+	}
+	if entries[0].Sequence == 0 {
+		return nil, fmt.Errorf("%w: sequence 0 is never used", kverr.ErrInvalidArgument)
+	}
+	m, err := New(generation, entries[0].Sequence-1, config)
+	if err != nil {
+		return nil, err
+	}
+
+	// m is not shared with anyone yet, so no lock is needed.
+	for _, entry := range entries {
+		if entry.Sequence != m.lastApplied+1 {
+			return nil, fmt.Errorf("%w: recovered sequence %d does not follow %d", kverr.ErrInvalidArgument, entry.Sequence, m.lastApplied)
+		}
+		if err := validateEntry(entry); err != nil {
+			return nil, err
+		}
+		height := randomHeight()
+		m.list.insert(newNode(entry, height))
+		m.actualUsage += accountedSize(len(entry.Key)+len(entry.Value), height)
+		m.lastApplied = entry.Sequence
+	}
+	m.sealed = true
+	return m, nil
+}
+
 // Generation returns the generation ID, which equals the WAL segment ID.
 func (m *Memtable) Generation() types.GenerationID {
 	return m.generation

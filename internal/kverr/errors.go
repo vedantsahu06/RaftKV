@@ -33,4 +33,13 @@ var (
 	// ErrRecoveryRequired means that existing database state cannot be opened
 	// by this build because recovery is not implemented.
 	ErrRecoveryRequired = errors.New("raftkv: existing database state requires recovery")
+
+	// ErrDatabaseLocked means that another Engine, in this or another process,
+	// owns the database directory.
+	ErrDatabaseLocked = errors.New("raftkv: database is in use by another process or Engine")
+
+	// ErrFlushFailed means that a background flush failed, so the Engine stopped
+	// accepting writes. Reads still work. Every acknowledged write is safe in
+	// the WAL; reopening the database recovers it and clears the condition.
+	ErrFlushFailed = errors.New("raftkv: writes stopped because a flush failed; reopen the database")
 )

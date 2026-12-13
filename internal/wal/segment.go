@@ -56,6 +56,41 @@ type Segment struct {
 
 	mu    sync.Mutex
 	state SegmentState
+
+	// firstSequence and lastSequence are the range of records that the writer
+	// wrote and Synced into this segment. Both are zero while the segment holds
+	// no synced record. Info reports them for deletion.
+	firstSequence types.Sequence
+	lastSequence  types.Sequence
+}
+
+// SegmentInfo is the metadata needed to delete a WAL segment: its ID, the
+// sequence range of its records and whether it is sealed. It is a plain value,
+// so the Engine can keep it for as long as a segment waits for deletion without
+// keeping a Segment or its generation alive.
+//
+// It comes from Segment.Info during normal operation, or from the recovery
+// scan of the segment's records after a restart. MinSequence and MaxSequence
+// are zero for a segment that holds no record; such a segment is never
+// eligible for deletion.
+type SegmentInfo struct {
+	ID          types.SegmentID
+	MinSequence types.Sequence
+	MaxSequence types.Sequence
+	Sealed      bool
+}
+
+// Info returns the segment's deletion metadata.
+func (s *Segment) Info() SegmentInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return SegmentInfo{
+		ID:          s.id,
+		MinSequence: s.firstSequence,
+		MaxSequence: s.lastSequence,
+		Sealed:      s.state == SegmentSealed,
+	}
 }
 
 // CreateSegment creates and durably publishes a new empty WAL segment.
@@ -204,6 +239,19 @@ func (s *Segment) State() SegmentState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.state
+}
+
+// recordSynced notes the sequences of one batch after its Sync succeeded.
+// Batches are synced in sequence order, so the first batch sets the start of
+// the range and every batch moves its end.
+func (s *Segment) recordSynced(first, last types.Sequence) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.firstSequence == 0 {
+		s.firstSequence = first
+	}
+	s.lastSequence = last
 }
 
 // Seal closes the segment to further appends.

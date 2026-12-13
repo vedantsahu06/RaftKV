@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,8 +14,10 @@ import (
 	"github.com/vedantsahu06/raftkv/internal/dbdir"
 	"github.com/vedantsahu06/raftkv/internal/filesystem"
 	"github.com/vedantsahu06/raftkv/internal/kverr"
+	"github.com/vedantsahu06/raftkv/internal/manifest"
 	"github.com/vedantsahu06/raftkv/internal/memtable"
 	"github.com/vedantsahu06/raftkv/internal/platform"
+	"github.com/vedantsahu06/raftkv/internal/sstable"
 	"github.com/vedantsahu06/raftkv/internal/types"
 	"github.com/vedantsahu06/raftkv/internal/wal"
 )
@@ -35,24 +38,35 @@ var errInjected = errors.New("injected failure")
 type testFS struct {
 	filesystem.FS
 
-	mu          sync.Mutex
-	failAt      int
-	counted     []string
-	injected    bool
-	syncRelease chan struct{}
-	syncStarted chan struct{}
+	mu           sync.Mutex
+	failAt       int
+	counted      []string
+	injected     bool
+	injectedPath string
+	syncRelease  chan struct{}
+	syncStarted  chan struct{}
+
+	// failName and failPath, when set, make every operation with that name on
+	// a path containing failPath fail. Tests use it to break one kind of file
+	// (for example only Manifest renames) without counting steps.
+	failName string
+	failPath string
 }
 
-func (f *testFS) step(name string) error {
+func (f *testFS) step(name, path string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if f.failName == name && f.failPath != "" && strings.Contains(path, f.failPath) {
+		return fmt.Errorf("%s %s: %w", name, path, errInjected)
+	}
 	if f.failAt == 0 {
 		return nil
 	}
 	f.counted = append(f.counted, name)
 	if len(f.counted) == f.failAt {
 		f.injected = true
+		f.injectedPath = path
 		return fmt.Errorf("%s: %w", name, errInjected)
 	}
 	return nil
@@ -64,6 +78,28 @@ func (f *testFS) armFailure(failAt int) {
 	f.failAt = failAt
 	f.counted = nil
 	f.injected = false
+	f.injectedPath = ""
+}
+
+// failedPath returns the path of the operation that failed because of
+// armFailure.
+func (f *testFS) failedPath() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.injectedPath
+}
+
+// failOn makes every operation called name on a path containing path fail,
+// until clearFailOn is called.
+func (f *testFS) failOn(name, path string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failName = name
+	f.failPath = path
+}
+
+func (f *testFS) clearFailOn() {
+	f.failOn("", "")
 }
 
 func (f *testFS) countedSteps() ([]string, bool) {
@@ -96,50 +132,50 @@ func (f *testFS) waitSyncStarted(t *testing.T) {
 }
 
 func (f *testFS) Stat(path string) (fs.FileInfo, error) {
-	if err := f.step("stat"); err != nil {
+	if err := f.step("stat", path); err != nil {
 		return nil, err
 	}
 	return f.FS.Stat(path)
 }
 
 func (f *testFS) CreateExclusive(path string) (filesystem.File, error) {
-	if err := f.step("create"); err != nil {
+	if err := f.step("create", path); err != nil {
 		return nil, err
 	}
 	file, err := f.FS.CreateExclusive(path)
 	if err != nil {
 		return nil, err
 	}
-	return &testFile{File: file, fs: f}, nil
+	return &testFile{File: file, fs: f, path: path}, nil
 }
 
 func (f *testFS) OpenFile(path string, flag int, perm fs.FileMode) (filesystem.File, error) {
-	if err := f.step("openfile"); err != nil {
+	if err := f.step("openfile", path); err != nil {
 		return nil, err
 	}
 	file, err := f.FS.OpenFile(path, flag, perm)
 	if err != nil {
 		return nil, err
 	}
-	return &testFile{File: file, fs: f}, nil
+	return &testFile{File: file, fs: f, path: path}, nil
 }
 
 func (f *testFS) RenameNoReplace(oldpath, newpath string) error {
-	if err := f.step("rename"); err != nil {
+	if err := f.step("rename", newpath); err != nil {
 		return err
 	}
 	return f.FS.RenameNoReplace(oldpath, newpath)
 }
 
 func (f *testFS) Remove(path string) error {
-	if err := f.step("remove"); err != nil {
+	if err := f.step("remove", path); err != nil {
 		return err
 	}
 	return f.FS.Remove(path)
 }
 
 func (f *testFS) SyncDir(path string) error {
-	if err := f.step("syncdir"); err != nil {
+	if err := f.step("syncdir", path); err != nil {
 		return err
 	}
 	return f.FS.SyncDir(path)
@@ -147,18 +183,19 @@ func (f *testFS) SyncDir(path string) error {
 
 type testFile struct {
 	filesystem.File
-	fs *testFS
+	fs   *testFS
+	path string
 }
 
 func (f *testFile) Write(p []byte) (int, error) {
-	if err := f.fs.step("file.write"); err != nil {
+	if err := f.fs.step("file.write", f.path); err != nil {
 		return 0, err
 	}
 	return f.File.Write(p)
 }
 
 func (f *testFile) Sync() error {
-	if err := f.fs.step("file.sync"); err != nil {
+	if err := f.fs.step("file.sync", f.path); err != nil {
 		return err
 	}
 
@@ -179,14 +216,14 @@ func (f *testFile) Sync() error {
 func (f *testFile) Close() error {
 	// Always close the real handle, so an injected failure cannot leak it.
 	closeErr := f.File.Close()
-	if err := f.fs.step("file.close"); err != nil {
+	if err := f.fs.step("file.close", f.path); err != nil {
 		return err
 	}
 	return closeErr
 }
 
 func (f *testFile) Seek(offset int64, whence int) (int64, error) {
-	if err := f.fs.step("file.seek"); err != nil {
+	if err := f.fs.step("file.seek", f.path); err != nil {
 		return 0, err
 	}
 	return f.File.Seek(offset, whence)
@@ -223,6 +260,8 @@ func newTestEnv(t *testing.T) *testEnv {
 func (e *testEnv) config() Config {
 	return Config{
 		WALDir:      e.layout.WAL,
+		SSTableDir:  e.layout.SSTables,
+		ManifestDir: e.layout.Manifest,
 		SegmentSize: 1 << 30,
 		Writer: wal.WriterConfig{
 			QueueCapacity:       64,
@@ -239,7 +278,7 @@ func (e *testEnv) config() Config {
 func (e *testEnv) open(config Config) *Manager {
 	e.t.Helper()
 
-	m, err := Open(e.fs, config, 1, 0, nil)
+	m, err := Open(e.fs, config, 1, 0, emptyState(), 1, nil, nil)
 	if err != nil {
 		e.t.Fatalf("Open: %v", err)
 	}
@@ -349,4 +388,117 @@ func reservationSize(t *testing.T, key, value string) int64 {
 		t.Fatal(err)
 	}
 	return reservation.Size()
+}
+
+// emptyState is the Manifest state of a database whose first Manifest is not
+// published yet.
+func emptyState() manifest.Manifest {
+	return manifest.Manifest{FormatVersion: manifest.FormatVersion, NextSSTableID: 1}
+}
+
+// publishedTestState is a valid published state with one SSTable covering
+// sequences 1..flushed. It is only used where no file has to exist.
+func publishedTestState(flushed types.Sequence) manifest.Manifest {
+	return manifest.Manifest{
+		FormatVersion:     manifest.FormatVersion,
+		Version:           1,
+		FlushedThroughSeq: flushed,
+		NextSSTableID:     2,
+		SSTables: []sstable.Metadata{{
+			ID:                 1,
+			Filename:           "sstable-000001.sst",
+			FileSize:           100,
+			SmallestKey:        []byte("a"),
+			LargestKey:         []byte("z"),
+			MinSequence:        1,
+			MaxSequence:        flushed,
+			SourceWALSegmentID: 1,
+		}},
+	}
+}
+
+// forceSwitch seals the active generation through the real switch code, as a
+// trigger would. Tests use it to choose generation boundaries exactly.
+func forceSwitch(t *testing.T, m *Manager) {
+	t.Helper()
+
+	m.gate <- struct{}{}
+	err := m.switchLocked()
+	m.unlockGate()
+	if err != nil {
+		t.Fatalf("switch: %v", err)
+	}
+}
+
+// manifestVersions returns the final Manifest versions on disk.
+func (e *testEnv) manifestVersions() []types.ManifestVersion {
+	e.t.Helper()
+
+	scan, err := manifest.ScanVersions(e.disk, e.layout.Manifest)
+	if err != nil {
+		e.t.Fatalf("ScanVersions: %v", err)
+	}
+	return scan.Final
+}
+
+func (e *testEnv) readManifest(version types.ManifestVersion) manifest.Manifest {
+	e.t.Helper()
+
+	state, err := manifest.ReadVersion(e.disk, e.layout.Manifest, version)
+	if err != nil {
+		e.t.Fatalf("ReadVersion(%d): %v", version, err)
+	}
+	return state
+}
+
+// sstableNames returns every file name in the SSTable directory.
+func (e *testEnv) sstableNames() []string {
+	e.t.Helper()
+
+	entries, err := e.disk.ReadDir(e.layout.SSTables)
+	if err != nil {
+		e.t.Fatalf("ReadDir: %v", err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+// tableEntries reads every entry of a published SSTable.
+func (e *testEnv) tableEntries(table sstable.Metadata) []sstable.Entry {
+	e.t.Helper()
+
+	_, entries, err := sstable.ReadEntries(e.disk, filepath.Join(e.layout.SSTables, table.Filename))
+	if err != nil {
+		e.t.Fatalf("ReadEntries(%s): %v", table.Filename, err)
+	}
+	return entries
+}
+
+func (e *testEnv) walPath(id types.SegmentID) string {
+	e.t.Helper()
+
+	name, err := wal.SegmentFileName(id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return filepath.Join(e.layout.WAL, name)
+}
+
+func (e *testEnv) requireExists(path string) {
+	e.t.Helper()
+
+	if _, err := e.disk.Stat(path); err != nil {
+		e.t.Fatalf("Stat(%q) = %v, want an existing file", path, err)
+	}
+}
+
+func (e *testEnv) requireNotExist(path string) {
+	e.t.Helper()
+
+	if _, err := e.disk.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		e.t.Fatalf("Stat(%q) = %v, want fs.ErrNotExist", path, err)
+	}
 }

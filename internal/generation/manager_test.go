@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/vedantsahu06/raftkv/internal/kverr"
+	"github.com/vedantsahu06/raftkv/internal/manifest"
 	"github.com/vedantsahu06/raftkv/internal/memtable"
 	"github.com/vedantsahu06/raftkv/internal/sstable"
 	"github.com/vedantsahu06/raftkv/internal/types"
@@ -40,13 +41,28 @@ func requireView(t *testing.T, m *Manager, wantActive types.GenerationID, wantIm
 // switch, and the new generation continues the global sequence.
 func TestOpenContinuesSequenceAndDoesNotSwitch(t *testing.T) {
 	env := newTestEnv(t)
-	tables := []sstable.Metadata{{ID: 4, SourceWALSegmentID: 2}}
+	state := manifest.Manifest{
+		FormatVersion:     manifest.FormatVersion,
+		Version:           7,
+		FlushedThroughSeq: 41,
+		NextSSTableID:     5,
+		SSTables: []sstable.Metadata{{
+			ID:                 4,
+			Filename:           "sstable-000004.sst",
+			FileSize:           100,
+			SmallestKey:        []byte("a"),
+			LargestKey:         []byte("z"),
+			MinSequence:        1,
+			MaxSequence:        41,
+			SourceWALSegmentID: 2,
+		}},
+	}
 
-	m, err := Open(env.fs, env.config(), 3, 41, tables)
+	m, err := Open(env.fs, env.config(), 3, 41, state, 5, nil, nil)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	tables[0].ID = 99 // Open must have kept its own copy
+	state.SSTables[0].ID = 99 // Open must have kept its own copy
 
 	view, readSequence := m.Acquire()
 	if readSequence != 41 || view.Active().Generation() != 3 || len(view.Immutables()) != 0 {
@@ -81,18 +97,43 @@ func TestOpenRejectsInvalidSettings(t *testing.T) {
 
 	tiny := env.config()
 	tiny.SegmentSize = types.WALSegmentHeaderSize + types.WALRecordOverhead // no room for a key
-	if _, err := Open(env.fs, tiny, 1, 0, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
+	if _, err := Open(env.fs, tiny, 1, 0, emptyState(), 1, nil, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
 		t.Fatalf("Open with a tiny segment = %v, want ErrInvalidArgument", err)
 	}
 
 	badMemtable := env.config()
 	badMemtable.Memtable.SwitchThreshold = badMemtable.Memtable.HardLimit
-	if _, err := Open(env.fs, badMemtable, 1, 0, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
+	if _, err := Open(env.fs, badMemtable, 1, 0, emptyState(), 1, nil, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
 		t.Fatalf("Open with a bad Memtable config = %v, want ErrInvalidArgument", err)
 	}
 
-	if _, err := Open(nil, env.config(), 1, 0, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
+	if _, err := Open(nil, env.config(), 1, 0, emptyState(), 1, nil, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
 		t.Fatalf("Open with nil filesystem = %v, want ErrInvalidArgument", err)
+	}
+
+	noManifestDir := env.config()
+	noManifestDir.ManifestDir = ""
+	if _, err := Open(env.fs, noManifestDir, 1, 0, emptyState(), 1, nil, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
+		t.Fatalf("Open without a Manifest directory = %v, want ErrInvalidArgument", err)
+	}
+
+	badStates := []struct {
+		name          string
+		state         manifest.Manifest
+		lastSequence  types.Sequence
+		nextSSTableID types.SSTableID
+	}{
+		{"unpublished state with a watermark", manifest.Manifest{FormatVersion: manifest.FormatVersion, FlushedThroughSeq: 3, NextSSTableID: 1}, 3, 1},
+		{"zero NextSSTableID", manifest.Manifest{FormatVersion: manifest.FormatVersion}, 0, 1},
+		{"wrong format version", manifest.Manifest{FormatVersion: 2, NextSSTableID: 1}, 0, 1},
+		{"invalid published state", manifest.Manifest{FormatVersion: manifest.FormatVersion, Version: 1, FlushedThroughSeq: 5, NextSSTableID: 1}, 5, 1},
+		{"next SSTable ID below the Manifest", manifest.Manifest{FormatVersion: manifest.FormatVersion, NextSSTableID: 4}, 0, 3},
+		{"last sequence below the watermark", publishedTestState(10), 9, 2},
+	}
+	for _, test := range badStates {
+		if _, err := Open(env.fs, env.config(), 1, test.lastSequence, test.state, test.nextSSTableID, nil, nil); !errors.Is(err, kverr.ErrInvalidArgument) {
+			t.Fatalf("Open with %s = %v, want ErrInvalidArgument", test.name, err)
+		}
 	}
 
 	// Rejected settings must not leave a segment behind.

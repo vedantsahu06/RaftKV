@@ -26,6 +26,14 @@ var ErrUnsupported = kverr.ErrUnsupported
 // fixed local NTFS volume.
 var ErrUnsupportedVolume = kverr.ErrUnsupportedVolume
 
-// ErrRecoveryRequired is returned when Open finds existing database artifacts.
-// This build does not implement recovery and never initializes empty over them.
+// ErrRecoveryRequired is kept for API compatibility. Open now recovers an
+// existing database instead of returning it.
 var ErrRecoveryRequired = kverr.ErrRecoveryRequired
+
+// ErrDatabaseLocked is returned by Open when another Engine, in this or another
+// process, already owns the database directory.
+var ErrDatabaseLocked = kverr.ErrDatabaseLocked
+
+// ErrFlushFailed is returned by Put and Delete after a background flush failed.
+// Reads keep working. Close and reopen the database to recover and continue.
+var ErrFlushFailed = kverr.ErrFlushFailed

@@ -70,10 +70,16 @@ func TestOpenCreatesLayoutAndNormalizesConfig(t *testing.T) {
 	}
 }
 
-func TestOpenRejectsExistingArtifacts(t *testing.T) {
+// TestOpenRejectsCorruptDatabaseWithoutChangingIt: an existing database is
+// recovered, never initialized over. When recovery cannot prove a consistent
+// state, Open fails, changes nothing and releases the ownership lock.
+func TestOpenRejectsCorruptDatabaseWithoutChangingIt(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "db")
 	engine, err := Open(DefaultConfig(dir))
 	if err != nil {
+		if errors.Is(err, ErrUnsupported) || errors.Is(err, ErrUnsupportedVolume) {
+			t.Skipf("test environment is not supported: %v", err)
+		}
 		t.Fatalf("first Open() = %v", err)
 	}
 	closeTestEngine(t, engine)
@@ -83,19 +89,17 @@ func TestOpenRejectsExistingArtifacts(t *testing.T) {
 		t.Fatalf("write artifact: %v", err)
 	}
 
-	_, err = Open(DefaultConfig(dir))
-	if !errors.Is(err, ErrRecoveryRequired) {
-		t.Fatalf("Open() = %v, want ErrRecoveryRequired", err)
-	}
-	var existingErr *dbdir.ExistingArtifactsError
-	if !errors.As(err, &existingErr) {
-		t.Fatalf("Open() error = %T, want *dbdir.ExistingArtifactsError", err)
-	}
-	if len(existingErr.Artifacts) != 1 || existingErr.Artifacts[0].Path != "wal/wal-00000000000000000001.wal" {
-		t.Errorf("artifacts = %+v, want wal/wal-00000000000000000001.wal", existingErr.Artifacts)
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err = Open(DefaultConfig(dir))
+		if err == nil || errors.Is(err, ErrDatabaseLocked) {
+			t.Fatalf("Open() attempt %d = %v, want a recovery failure", attempt, err)
+		}
 	}
 	if contents, readErr := os.ReadFile(artifact); readErr != nil || string(contents) != "existing" {
 		t.Errorf("artifact changed: contents=%q err=%v", contents, readErr)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, dbdir.WALDirName)); len(entries) != 1 {
+		t.Errorf("WAL directory has %d entries after failed opens, want 1", len(entries))
 	}
 }
 
@@ -106,10 +110,10 @@ func TestOpenRejectsUnknownRootArtifact(t *testing.T) {
 	}
 
 	_, err := Open(DefaultConfig(dir))
-	if !errors.Is(err, ErrRecoveryRequired) {
-		t.Fatalf("Open() = %v, want ErrRecoveryRequired", err)
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("Open() = %v, want ErrInvalidArgument", err)
 	}
-	for _, name := range []string{dbdir.WALDirName, dbdir.SSTablesDirName, dbdir.ManifestDirName} {
+	for _, name := range []string{dbdir.WALDirName, dbdir.SSTablesDirName, dbdir.ManifestDirName, dbdir.LockFileName} {
 		if _, statErr := os.Stat(filepath.Join(dir, name)); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Errorf("%s directory was created over existing artifacts: %v", name, statErr)
 		}
@@ -135,25 +139,6 @@ func TestOpenRejectsEmptyDirectory(t *testing.T) {
 	_, err := Open(Config{})
 	if !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("Open() = %v, want ErrInvalidArgument", err)
-	}
-}
-
-func TestDataOperationsNotImplemented(t *testing.T) {
-	engine := openTestEngine(t)
-	ctx := context.Background()
-
-	if err := engine.Put(ctx, []byte("key"), []byte("value")); !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("Put() = %v, want ErrNotImplemented", err)
-	}
-	value, err := engine.Get(ctx, []byte("key"))
-	if !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("Get() = %v, want ErrNotImplemented", err)
-	}
-	if value != nil {
-		t.Errorf("Get() value = %q, want nil", value)
-	}
-	if err := engine.Delete(ctx, []byte("key")); !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("Delete() = %v, want ErrNotImplemented", err)
 	}
 }
 

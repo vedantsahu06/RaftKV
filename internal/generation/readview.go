@@ -136,8 +136,8 @@ func (vs *views) acquire() (*ReadView, types.Sequence) {
 }
 
 // published returns the published view without adding a reference. Only a
-// publisher may use it, to build the next view, because only publishers can
-// replace the view.
+// publisher holding Manager.publishMu may use it, to build the next view; the
+// view cannot be replaced while that lock is held.
 func (vs *views) published() *ReadView {
 	vs.mu.RLock()
 	defer vs.mu.RUnlock()

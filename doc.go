@@ -1,8 +1,11 @@
 // Package raftkv implements the Phase 1 single-node RaftKV storage engine.
 //
-// This build contains the Milestone 1 foundation: configuration, database
-// directory initialization, the filesystem abstraction and the public API
-// surface. Put, Get and Delete are not implemented yet and return
-// ErrNotImplemented. No WAL, Memtable, SSTable or Manifest format is present in
-// this milestone, and no durability guarantee is claimed.
+// Open takes exclusive ownership of a database directory, recovers it, and
+// returns an Engine. Put and Delete return only after the write is durable in
+// the write-ahead log and visible to reads. Get reads one consistent snapshot
+// from the Memtables and the published SSTables. Close shuts down gracefully
+// and releases ownership.
+//
+// Phase 1 supports Windows with fixed local NTFS only. Power-loss durability of
+// directory entries on that platform is not yet validated (AQ-003).
 package raftkv

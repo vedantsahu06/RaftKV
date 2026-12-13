@@ -3,7 +3,9 @@ package recovery
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 
 	"github.com/vedantsahu06/raftkv/internal/dbdir"
 	"github.com/vedantsahu06/raftkv/internal/filesystem"
@@ -25,6 +27,10 @@ type Generation struct {
 	// SegmentID is the WAL segment ID, which is also the generation ID.
 	SegmentID types.SegmentID
 
+	// Segment is the segment's deletion metadata, rebuilt from its records.
+	// It is needed once this generation is flushed and its WAL may be deleted.
+	Segment wal.SegmentInfo
+
 	// Records holds every record of the segment in ascending sequence order.
 	// The slice is never empty.
 	Records []wal.Record
@@ -40,9 +46,13 @@ type Result struct {
 	// is a fresh version published from proven SSTable and WAL evidence.
 	Reconstructed bool
 
-	// FlushedSegments lists present WAL segments whose records are all
-	// represented by a published SSTable. They contribute nothing to replay.
-	FlushedSegments []types.SegmentID
+	// FlushedSegments lists the deletion metadata of present WAL segments whose
+	// records are all represented by a published SSTable of the selected
+	// Manifest, in segment order. They contribute nothing to replay. They are
+	// the Engine's pending WAL deletions: each one is deleted once the oldest
+	// retained Manifest also covers it. Their sequence ranges come from the
+	// same scan that validated the segment, and every one is sealed.
+	FlushedSegments []wal.SegmentInfo
 
 	// EmptySegments lists present WAL segments with no records. An empty
 	// generation is valid, needs no replay and produces no SSTable.
@@ -111,9 +121,14 @@ func Recover(fsys filesystem.FS, layout dbdir.Layout) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	result.NextSSTableID, err = nextSSTableID(fsys, layout.SSTables, selected)
+	result.NextSSTableID, err = nextSSTableID(fsys, layout, selected)
 	if err != nil {
 		return Result{}, err
+	}
+	// A reconstructed Manifest persists the high-water mark, so a later
+	// fallback to it can never hand out an ID that was already used.
+	if reconstructed {
+		selected.NextSSTableID = result.NextSSTableID
 	}
 
 	// Every check has passed. Only now may files be modified.
@@ -196,6 +211,9 @@ func mapSegments(fsys filesystem.FS, walDir string, selected manifest.Manifest) 
 	for _, table := range selected.SSTables {
 		tablesBySegment[table.SourceWALSegmentID] = table
 	}
+	if err := checkNoMissingSegments(fsys, walDir, ids, tablesBySegment); err != nil {
+		return Result{}, nil, err
+	}
 
 	watermark := selected.FlushedThroughSeq
 	nextUnflushed := watermark + 1
@@ -240,6 +258,9 @@ func mapSegments(fsys filesystem.FS, walDir string, selected manifest.Manifest) 
 
 		first := contents.Records[0].Sequence
 		last := contents.Records[len(contents.Records)-1].Sequence
+		// The range comes from this validating scan; no second scan is needed.
+		// Recovery never appends to an existing segment, so it is sealed.
+		info := wal.SegmentInfo{ID: id, MinSequence: first, MaxSequence: last, Sealed: true}
 		if first <= highestSeen {
 			return Result{}, nil, fmt.Errorf("%w: WAL segment %d starts at sequence %d, overlapping an earlier segment that reached %d", ErrInconsistent, id, first, highestSeen)
 		}
@@ -253,7 +274,7 @@ func mapSegments(fsys filesystem.FS, walDir string, selected manifest.Manifest) 
 			if table.MinSequence != first || table.MaxSequence != last {
 				return Result{}, nil, fmt.Errorf("%w: WAL segment %d has sequences %d..%d but SSTable %d built from it has %d..%d", ErrInconsistent, id, first, last, table.ID, table.MinSequence, table.MaxSequence)
 			}
-			result.FlushedSegments = append(result.FlushedSegments, id)
+			result.FlushedSegments = append(result.FlushedSegments, info)
 
 		case first > watermark:
 			if hasTable {
@@ -265,7 +286,7 @@ func mapSegments(fsys filesystem.FS, walDir string, selected manifest.Manifest) 
 				return Result{}, nil, fmt.Errorf("%w: WAL segment %d starts at sequence %d, want %d (missing segment or sequence gap)", ErrInconsistent, id, first, nextUnflushed)
 			}
 			nextUnflushed = last + 1
-			result.Generations = append(result.Generations, Generation{SegmentID: id, Records: contents.Records})
+			result.Generations = append(result.Generations, Generation{SegmentID: id, Segment: info, Records: contents.Records})
 
 		default:
 			return Result{}, nil, fmt.Errorf("%w: WAL segment %d (sequences %d..%d) straddles the watermark %d", ErrInconsistent, id, first, last, watermark)
@@ -273,6 +294,57 @@ func mapSegments(fsys filesystem.FS, walDir string, selected manifest.Manifest) 
 	}
 
 	return result, tail, nil
+}
+
+// checkNoMissingSegments proves that no WAL segment disappeared while its
+// records were still needed.
+//
+// Segment IDs are handed out one after another from 1 and never skipped: a new
+// database starts at 1, a switch uses the next ID, and a restart continues one
+// past the highest ID on disk. So every ID from 1 up to the highest known ID
+// must be explained by one of:
+//
+//   - a WAL segment file;
+//   - a temporary WAL segment file: its creation never finished, so it never
+//     held an acknowledged write, but its ID was used;
+//   - an SSTable of the selected Manifest built from that segment: the SSTable
+//     is fully validated and holds exactly that segment's records, so the
+//     segment was deleted safely after its flush.
+//
+// An unexplained ID is a segment that is gone although no published SSTable
+// holds its records. Those records may have been acknowledged, so recovery
+// fails instead of continuing without them. Checking sequence numbers alone
+// misses this when only empty segments follow the missing one.
+//
+// A missing newest segment cannot be detected here: no later ID shows that it
+// existed.
+func checkNoMissingSegments(fsys filesystem.FS, walDir string, segments []types.SegmentID, tablesBySegment map[types.SegmentID]sstable.Metadata) error {
+	known := make(map[types.SegmentID]bool)
+	for _, id := range segments {
+		known[id] = true
+	}
+	for id := range tablesBySegment {
+		known[id] = true
+	}
+	entries, err := fsys.ReadDir(walDir)
+	if err != nil {
+		return fmt.Errorf("read WAL directory %q: %w", walDir, err)
+	}
+	for _, entry := range entries {
+		if id, err := wal.ParseSegmentTempFileName(entry.Name()); err == nil && !entry.IsDir() {
+			known[id] = true
+		}
+	}
+
+	// The IDs are distinct and start at 1, so in ascending order the ID at
+	// index i must be i+1. The first one that is not reveals the missing ID.
+	for i, id := range slices.Sorted(maps.Keys(known)) {
+		want := types.SegmentID(i + 1)
+		if id != want {
+			return fmt.Errorf("%w: WAL segment %d is missing and no published SSTable was built from it, so its records may be lost", ErrInconsistent, want)
+		}
+	}
+	return nil
 }
 
 // nextSequence returns one greater than the highest flushed or recovered
@@ -309,15 +381,50 @@ func nextSegmentID(fsys filesystem.FS, walDir string, selected manifest.Manifest
 	return next, nil
 }
 
-// nextSSTableID applies D-076: the Manifest counter or one past the highest ID
-// of any SSTable file, final or temporary, whichever is greater.
-func nextSSTableID(fsys filesystem.FS, sstDir string, selected manifest.Manifest) (types.SSTableID, error) {
-	scan, err := sstable.ScanIDs(fsys, sstDir)
+// nextSSTableID applies D-076: the highest trusted Manifest counter or one past
+// the highest ID of any SSTable file, final or temporary, whichever is greater.
+//
+// Existing files alone are not enough: an SSTable that a Manifest listed may be
+// missing now, and its ID must still never be handed out again.
+func nextSSTableID(fsys filesystem.FS, layout dbdir.Layout, selected manifest.Manifest) (types.SSTableID, error) {
+	trusted, err := highestTrustedNextSSTableID(fsys, layout.Manifest)
+	if err != nil {
+		return 0, err
+	}
+	scan, err := sstable.ScanIDs(fsys, layout.SSTables)
 	if err != nil {
 		return 0, err
 	}
 	if len(scan.Malformed) > 0 {
 		return 0, fmt.Errorf("%w: unexpected SSTable directory entries %q", ErrInconsistent, scan.Malformed)
 	}
-	return sstable.NextID(selected.NextSSTableID, scan)
+	return sstable.NextID(max(trusted, selected.NextSSTableID), scan)
+}
+
+// highestTrustedNextSSTableID returns the highest NextSSTableID recorded by any
+// Manifest version on disk whose bytes pass checksum and schema validation.
+//
+// This includes a version that recovery cannot select, for example because an
+// SSTable it lists is missing: its valid bytes still prove which IDs were
+// handed out. A corrupt version proves nothing and is skipped. A version that
+// cannot be read at all fails recovery, because its counter might be the
+// highest one, and guessing could reuse an ID.
+func highestTrustedNextSSTableID(fsys filesystem.FS, manifestDir string) (types.SSTableID, error) {
+	scan, err := manifest.ScanVersions(fsys, manifestDir)
+	if err != nil {
+		return 0, err
+	}
+
+	highest := sstable.MinID
+	for _, version := range scan.Final {
+		state, err := manifest.ReadVersion(fsys, manifestDir, version)
+		if errors.Is(err, manifest.ErrCorrupt) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("read Manifest version %d for the SSTable ID high-water mark: %w", version, err)
+		}
+		highest = max(highest, state.NextSSTableID)
+	}
+	return highest, nil
 }

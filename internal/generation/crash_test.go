@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/vedantsahu06/raftkv/internal/kverr"
@@ -115,5 +116,91 @@ func TestSwitchWithoutFailureUsesExactlyTheseSteps(t *testing.T) {
 
 	if !slices.Equal(steps, switchSteps) {
 		t.Fatalf("switch steps = %v, want %v", steps, switchSteps)
+	}
+}
+
+// setupFlushCrash builds two sealed generations and an active one:
+// generation 1 holds sequences 1..2, generation 2 holds 3, generation 3 holds 4.
+func setupFlushCrash(t *testing.T) (*testEnv, *Manager) {
+	t.Helper()
+
+	env := newTestEnv(t)
+	m := env.open(env.config())
+	put(t, m, "a", "1")
+	put(t, m, "b", "2")
+	forceSwitch(t, m)
+	put(t, m, "c", "3")
+	forceSwitch(t, m)
+	put(t, m, "d", "4")
+	return env, m
+}
+
+var flushCrashWrites = map[types.Sequence]string{1: "a=1", 2: "b=2", 3: "c=3", 4: "d=4"}
+
+// TestCrashAtEveryFlushStep fails each filesystem step of a Flush in turn:
+// building both SSTables, publishing both Manifests and the cleanup that
+// deletes WAL segment 1. Every time:
+//
+//   - Flush reports the injected error and the write path keeps working;
+//   - recovery from the files left on disk (a crash right there) finds every
+//     acknowledged write exactly once;
+//   - a retried Flush completes, and recovery still finds every write.
+func TestCrashAtEveryFlushStep(t *testing.T) {
+	// Count the steps of a Flush that does not fail.
+	env, m := setupFlushCrash(t)
+	env.fs.armFailure(1 << 30)
+	err := m.Flush()
+	steps, _ := env.fs.countedSteps()
+	env.fs.armFailure(0)
+	if err != nil {
+		t.Fatalf("Flush without failure: %v", err)
+	}
+	if len(steps) < 10 {
+		t.Fatalf("a Flush used only %d steps: %v", len(steps), steps)
+	}
+
+	for step := 1; step <= len(steps); step++ {
+		t.Run(fmt.Sprintf("step %d %s", step, steps[step-1]), func(t *testing.T) {
+			env, m := setupFlushCrash(t)
+
+			env.fs.armFailure(step)
+			err := m.Flush()
+			_, injected := env.fs.countedSteps()
+			failedPath := env.fs.failedPath()
+			env.fs.armFailure(0)
+
+			if !injected {
+				t.Fatal("the failure was never injected")
+			}
+			// One kind of failure is absorbed on purpose: Manifest cleanup
+			// fully validates the SSTables of each version, and a version
+			// that fails validation is treated as invalid and kept. Keeping
+			// a file is always safe, so Flush succeeds.
+			validationRead := steps[step-1] == "stat" && strings.HasSuffix(failedPath, ".sst")
+			if !errors.Is(err, errInjected) && !(err == nil && validationRead) {
+				t.Fatalf("Flush = %v, want the injected failure", err)
+			}
+			if errors.Is(err, kverr.ErrFailed) {
+				t.Fatalf("Flush = %v: a flush failure must not fail the write path", err)
+			}
+			if err := m.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// A crash right after the failure.
+			requireWrites(t, recoveredWrites(t, env), flushCrashWrites)
+
+			// Or the process continues and retries.
+			if err := m.Flush(); err != nil {
+				t.Fatalf("retried Flush: %v", err)
+			}
+			requireWrites(t, recoveredWrites(t, env), flushCrashWrites)
+
+			versions := env.manifestVersions()
+			newest := env.readManifest(versions[len(versions)-1])
+			if newest.FlushedThroughSeq != 3 || len(newest.SSTables) != 2 {
+				t.Fatalf("newest Manifest = %+v, want both sealed generations published", newest)
+			}
+		})
 	}
 }
