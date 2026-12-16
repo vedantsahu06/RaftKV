@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"github.com/vedantsahu06/raftkv/internal/dbdir"
-	"github.com/vedantsahu06/raftkv/internal/filesystem"
-	"github.com/vedantsahu06/raftkv/internal/platform"
 	"github.com/vedantsahu06/raftkv/internal/types"
 )
 
@@ -27,6 +25,8 @@ func smallConfig(dir string) Config {
 	cfg.WAL.GroupCommitInterval = 50 * time.Microsecond
 	return cfg
 }
+
+var errInjected = errors.New("injected failure")
 
 func openEngine(t *testing.T, cfg Config) *Engine {
 	t.Helper()
@@ -323,75 +323,29 @@ func TestFlushFailureStopsWrites(t *testing.T) {
 	mustPut(t, reopened, "after", "reopen")
 }
 
-// syncFaultFS fails WAL file Syncs while failSync is set.
-type syncFaultFS struct {
-	filesystem.FS
-	failSync atomic.Bool
-}
-
-type syncFaultFile struct {
-	filesystem.File
-	fs *syncFaultFS
-}
-
-var errInjectedSync = errors.New("injected WAL sync failure")
-
-func (f *syncFaultFS) OpenFile(path string, flag int, perm os.FileMode) (filesystem.File, error) {
-	file, err := f.FS.OpenFile(path, flag, perm)
-	if err != nil || !strings.Contains(filepath.Base(path), "wal-") {
-		return file, err
-	}
-	return &syncFaultFile{File: file, fs: f}, nil
-}
-
-func (f *syncFaultFile) Sync() error {
-	if f.fs.failSync.Load() {
-		return errInjectedSync
-	}
-	return f.File.Sync()
-}
-
-// openWithSyncFaults opens an Engine the way Open does, but on a filesystem
-// that can fail WAL Syncs.
-func openWithSyncFaults(t *testing.T, dir string) (*Engine, *syncFaultFS) {
-	t.Helper()
-
-	cfg := DefaultConfig(dir).WithDefaults()
-	fsys, err := platform.New(dir)
-	if err != nil {
-		t.Skipf("test environment is not supported: %v", err)
-	}
-	if err := dbdir.CreateRoot(fsys, dir); err != nil {
-		t.Fatal(err)
-	}
-	lock, err := platform.LockFile(filepath.Join(dir, dbdir.LockFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	faulty := &syncFaultFS{FS: fsys}
-	engine, err := openLocked(cfg, faulty, dir)
-	if err != nil {
-		lock.Close()
-		t.Fatalf("openLocked: %v", err)
-	}
-	engine.lock = lock
-	go engine.runFlushes()
-	return engine, faulty
-}
-
 // TestEngineFailedRejectsReadsAndWrites: after a WAL Sync failure the Engine
 // is failed: writes and reads are rejected, Close reports the failure, and
 // recovery after reopening keeps every acknowledged write.
 func TestEngineFailedRejectsReadsAndWrites(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "db")
-	engine, faulty := openWithSyncFaults(t, dir)
+	var failSync atomic.Bool
+	hooks := &hookFS{before: func(op, path string) error {
+		if op == "sync" && failSync.Load() {
+			return errInjected
+		}
+		return nil
+	}}
+	engine, err := openWithHooks(t, DefaultConfig(dir), hooks, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mustPut(t, engine, "a", "1")
 
-	faulty.failSync.Store(true)
+	failSync.Store(true)
 	if err := engine.Put(context.Background(), []byte("b"), []byte("2")); !errors.Is(err, ErrFailed) {
 		t.Fatalf("Put() = %v, want ErrFailed", err)
 	}
-	faulty.failSync.Store(false)
+	failSync.Store(false)
 	if err := engine.Put(context.Background(), []byte("c"), []byte("3")); !errors.Is(err, ErrFailed) {
 		t.Fatalf("Put() after the failure = %v, want ErrFailed", err)
 	}

@@ -92,6 +92,7 @@ introduced here.
 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Future implementation order, dependencies, validation gates and testing |
 | [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md) | Remaining implementation validation requirements (AQ-003, AQ-004, AQ-006 and AQ-005 follow-up) |
 | [DECISIONS.md](DECISIONS.md) | Permanent architectural decision record with final status and rationale |
+| [VALIDATION_STATUS.md](VALIDATION_STATUS.md) | What the implementation has been tested to do, and what is not yet verified (power loss, race detector) |
 
 ## 5. Architecture at a glance
 

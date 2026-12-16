@@ -50,7 +50,7 @@ func emptyPublishState() Manifest {
 	}
 }
 
-func testMetadata(t *testing.T, id types.SSTableID, minSequence, maxSequence types.Sequence, source types.SegmentID) sstable.Metadata {
+func testMetadata(t testing.TB, id types.SSTableID, minSequence, maxSequence types.Sequence, source types.SegmentID) sstable.Metadata {
 	t.Helper()
 
 	filename, err := sstable.FileName(id)
